@@ -1,0 +1,33 @@
+[
+    {
+        "name": "Full-Wave Bridge Rectifier",
+        "description": "Uses four diodes in a bridge topology to convert full AC input to DC. Notice how the diodes direct the current so it always flows the same way through the load.",
+        "fingerprint": {
+            "topology_rules": [
+                "is_diode_bridge"
+            ]
+        }
+    },
+    {
+        "name": "Half-Wave Rectifier",
+        "description": "Uses a single diode to allow only one half-cycle of an AC waveform to pass, blocking the other half. It creates a pulsing DC output.",
+        "fingerprint": {
+            "topology_rules": [
+                "is_single_loop",
+                "has_one_diode"
+            ]
+        }
+    },
+    {
+        "name": "Half_wave_Rectifier",
+        "description": "Converts AC to DC,Blocks Half the Power ",
+        "fingerprint": {
+            "component_counts": {
+                "V": 1,
+                "D": 1,
+                "R": 1
+            }
+        }
+    }
+       
+]
