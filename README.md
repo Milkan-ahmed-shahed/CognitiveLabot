@@ -6,7 +6,7 @@
 
 Official implementation of the paper:  
 **"Cognitive Labot: A Netlist-Driven Autonomous Pipeline for Robotic Breadboard Circuit Assembly"**  
-*Md. Milkan Ahmed Shahed, Md. Julkar Naim Antor, Md. Sadakat Rahman Suharto, Sadia Islam Nupur, and S. M. Lutful Kabir.*  
+*Md. Milkan Ahmed Shahed, Md. Julkar Naim Antor, Md. Sadakat Rahman Suharto, Sadia Islam Nupur, and Prof. S. M. Lutful Kabir.*  
 Department of Electrical and Electronic Engineering, United International University, Dhaka, Bangladesh.
 
 ---
