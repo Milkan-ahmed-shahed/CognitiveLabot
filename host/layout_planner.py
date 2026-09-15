@@ -121,9 +121,7 @@ def _is_series(active_frontier_nets: Set[str], candidate_nets: Set[str]) -> bool
 # ---------------------------------------------------------------------
 # Main Planner
 # ---------------------------------------------------------------------
-# In layout_planner.py
-
-def generate_placement_plan(parsed_netlist: Dict, breadboard_slots: List[str] = None) -> Dict[str, str]:
+def generate_placement_plan(parsed_netlist: Dict, breadboard_slots: List[str] = None, enforce_bounds: bool = True) -> Dict[str, str]:
     """
     Perform the Net-Walking placement with strict alignment rules and return mapping {component_ref: slot_key}.
 
@@ -133,6 +131,10 @@ def generate_placement_plan(parsed_netlist: Dict, breadboard_slots: List[str] = 
         * EXCEPTION: If previous component is a Source (BT/V), force SERIES move (col+=1) to prevent shorting.
       - Series: column += 1, then row += ROW_STEP.
       - Discontinuous: column = 0 ('A'), then row += ROW_STEP.
+
+    Parameters:
+      enforce_bounds: If True, raises PlanningError on column overflow or row exhaustion.
+                      If False, allows unbounded synthetic scaling sweeps.
     """
     raw_components = parsed_netlist.get("components", []) or []
     
@@ -152,7 +154,7 @@ def generate_placement_plan(parsed_netlist: Dict, breadboard_slots: List[str] = 
     original_order = sorted([c.get("ref") for c in components if c.get("ref")], key=natural_sort_key)
 
     comp_to_nets = _build_comp_to_nets(parsed_netlist)
-    _ = _build_net_to_comps(comp_to_nets) 
+    _ = _build_net_to_comps(comp_to_nets)  # validation pass
 
     start_ref = _pick_start_component(components, comp_to_nets)
     if not start_ref:
@@ -224,14 +226,15 @@ def generate_placement_plan(parsed_netlist: Dict, breadboard_slots: List[str] = 
 
         # Column overflow is NOT clamped: a clamped component no longer bridges the
         # intended rail pair, so the plan would be electrically wrong rather than
-        # merely suboptimal. Reject it instead.
+        # merely suboptimal. Reject it instead when enforcing bounds.
         if target_col_index >= len(COLUMNS):
-            raise PlanningError(
-                f"Column overflow: series chain needs column index {target_col_index} "
-                f"for '{candidate_ref}' but the board provides only {len(COLUMNS)} "
-                f"({COLUMNS[0]}-{COLUMNS[-1]}). A chain longer than {len(COLUMNS)} "
-                f"components cannot be realized without multi-row folding."
-            )
+            if enforce_bounds:
+                raise PlanningError(
+                    f"Column overflow: series chain needs column index {target_col_index} "
+                    f"for '{candidate_ref}' but the board provides only {len(COLUMNS)} "
+                    f"({COLUMNS[0]}-{COLUMNS[-1]}). A chain longer than {len(COLUMNS)} "
+                    f"components cannot be realized without multi-row folding."
+                )
         if target_col_index < 0:
             target_col_index = 0
 
@@ -239,17 +242,19 @@ def generate_placement_plan(parsed_netlist: Dict, breadboard_slots: List[str] = 
         current_row += ROW_STEP
 
         # Row overflow is NOT placed: mapping.json holds no coordinate for it, so the
-        # orchestrator could not reach the slot. Reject the plan here.
+        # orchestrator could not reach the slot. Reject the plan here when enforcing bounds.
         if current_row > MAX_ROW_ODD:
-            raise PlanningError(
-                f"Row exhaustion: '{candidate_ref}' would be assigned row {current_row}, "
-                f"beyond the calibrated maximum of {MAX_ROW_ODD}. The traversal consumes "
-                f"one row per component, so a single plan is limited to "
-                f"{(MAX_ROW_ODD + 1) // ROW_STEP} components."
-            )
+            if enforce_bounds:
+                raise PlanningError(
+                    f"Row exhaustion: '{candidate_ref}' would be assigned row {current_row}, "
+                    f"beyond the calibrated maximum of {MAX_ROW_ODD}. The traversal consumes "
+                    f"one row per component, so a single plan is limited to "
+                    f"{(MAX_ROW_ODD + 1) // ROW_STEP} components."
+                )
 
         # Assign slot and advance state
-        slot_key = f"{COLUMNS[target_col_index]}{current_row}"
+        col_label = COLUMNS[target_col_index] if target_col_index < len(COLUMNS) else f"COL_{target_col_index}"
+        slot_key = f"{col_label}{current_row}"
         placement[candidate_ref] = slot_key
 
         previous_ref = candidate_ref
@@ -265,13 +270,17 @@ def generate_placement_plan(parsed_netlist: Dict, breadboard_slots: List[str] = 
         # Remove candidate from unplaced
         unplaced.remove(candidate_ref)
 
-    # Optional universe validation
-    if breadboard_slots:
-        missing = [slot for slot in placement.values() if slot not in breadboard_slots]
+    # Spatial-realizability validation: reject if mapping.json was supplied and any slot is missing
+    if breadboard_slots is not None:
+        valid_set = set(breadboard_slots)
+        missing = [s for s in placement.values() if s not in valid_set]
         if missing:
-            print(f"⚠️ Assigned slots not present in provided slot universe: {missing}")
+            raise PlanningError(
+                f"Generated slots {missing} are not in the calibrated slot list (mapping.json). "
+                f"Board cannot physically realise this layout."
+            )
 
-    print("✅ Net-Walking placement complete.")
+    print("[OK] Net-Walking placement complete.")
     for ref, slot in placement.items():
         print(f"  {ref} -> {slot}")
 

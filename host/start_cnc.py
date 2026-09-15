@@ -1,11 +1,12 @@
-#!/usr/bin/env python3
+import os
 import subprocess
 import sys
 
 def launch_cnc():
     # Commands to run in the terminal. 
     # 'exec bash' ensures the terminal stays open even if the command stops or fails.
-    cnc_command = "cd /home/milkan/CognitiveLabot && source .venv/bin/activate && python3 cnc_control.py; exec bash"
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    cnc_command = f'cd "{script_dir}" && python3 cnc_control.py; exec bash'
     
     terminals = ['lxterminal', 'gnome-terminal', 'konsole', 'xfce4-terminal', 'xterm']
     

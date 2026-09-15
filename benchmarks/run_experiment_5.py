@@ -65,7 +65,7 @@ E12_VALUES = ["100", "120", "150", "180", "220", "270", "330", "390",
               "2.2k", "2.7k", "3.3k", "3.9k", "4.7k", "5.6k", "6.8k",
               "8.2k", "10k"]
 
-def generate_random_netlist(n_components: int) -> Dict:
+def generate_random_netlist(n_components: int, max_series: int = 9) -> Dict:
     """
     Generates a fresh random netlist for each iteration.
     - Randomized E12 component values
@@ -74,11 +74,13 @@ def generate_random_netlist(n_components: int) -> Dict:
     """
     components = []
     nets = {}
+    chain_nets = []
 
     # Create components with random E12 values
     refs = [f"R{i}" for i in range(1, n_components + 1)]
     random.shuffle(refs)  # Shuffle reference designator ordering
 
+    series_count = 0
     for idx, ref in enumerate(refs):
         components.append({
             "ref": ref,
@@ -89,15 +91,17 @@ def generate_random_netlist(n_components: int) -> Dict:
         # Build a mixed series-parallel topology:
         # ~70% series chain links, ~30% parallel branches
         i = idx + 1
-        if random.random() < 0.3 and i > 1:
-            # Parallel: connect to same nets as a previous component
-            prev_idx = random.randint(0, idx - 1)
-            net_in = f"Net_{prev_idx}"
-            net_out = f"Net_{prev_idx + 1}"
+        force_parallel = (series_count >= max_series)
+        if (random.random() < 0.3 or force_parallel) and chain_nets:
+            # Parallel: connect across same two nets as an existing branch
+            chosen_pair = random.choice(chain_nets)
+            net_in, net_out = chosen_pair
         else:
-            # Series chain
-            net_in = f"Net_{i-1}" if i > 1 else "GND"
-            net_out = f"Net_{i}"
+            # Series chain step
+            net_in = f"Net_{series_count}" if series_count > 0 else "GND"
+            series_count += 1
+            net_out = f"Net_{series_count}"
+            chain_nets.append((net_in, net_out))
 
         nets.setdefault(net_in, []).append({"ref": ref, "pin": "1"})
         nets.setdefault(net_out, []).append({"ref": ref, "pin": "2"})
@@ -203,11 +207,11 @@ def run_benchmark():
     for n in (10, 20, 40, 80, 160):
         ts = []
         for _ in range(200):
-            netlist = generate_random_netlist(n)
+            netlist = generate_random_netlist(n, max_series=n)
             sys.stdout = io.StringIO()
             try:
                 t0 = time.perf_counter()
-                generate_placement_plan(netlist)
+                generate_placement_plan(netlist, enforce_bounds=False)
                 t1 = time.perf_counter()
             finally:
                 sys.stdout = old_stdout

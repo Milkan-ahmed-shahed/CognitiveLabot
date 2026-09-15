@@ -62,7 +62,7 @@ PROBE_OFFSET_Y = 0.0
 
 
 # Where to read mapping.json (explicit path)
-MAPPING_FILE_PATH = os.path.join(os.path.expanduser("~"), "CognitiveLabot", "mapping.json")
+MAPPING_FILE_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "mapping.json")
 
 # ---------------- Globals initialized at import ----------------
 ser = None              # type: Optional[object]
@@ -952,7 +952,7 @@ def manual_jog(dx: int, dy: int, dz: int) -> Dict[str, float]:
         print(f"❌ Manual jog unexpected error: {e}")
     finally:
         _apply_rotation_gripper(ROT_HORIZONTAL_ANGLE, current_position["gripper"])
-        return dict(current_position)
+    return dict(current_position)
 
 
 def move_to_specific_slot(slot_key: str) -> bool:
