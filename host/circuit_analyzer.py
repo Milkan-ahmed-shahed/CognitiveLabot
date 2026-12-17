@@ -1,27 +1,24 @@
 from collections import defaultdict
 import re
 
+import values as values_mod
+
+# Explicit result codes. Callers gate on status == STATUS_OK and nothing else;
+# matching on description text (the previous approach) let "too complex" and
+# "no power source" results through the build gate.
+STATUS_OK = "OK"                      # fully reduced series-parallel circuit
+STATUS_FAULT = "FAULT"                # open, floating pin, short, unreadable value
+STATUS_NOT_REDUCIBLE = "NOT_REDUCIBLE"  # e.g. bridge networks
+STATUS_NO_SOURCE = "NO_SOURCE"
+STATUS_ERROR = "ERROR"                # the analyzer itself failed
+
 def parse_value(val_str, comp_type):
-    """Converts a string like '10k' or '10uF' into a float for math."""
-    val_str = str(val_str).lower().strip().replace(' ', '')
-    if not val_str: return 0.0
-    
-    # Strip unit letters (f, u, k, m, r, v)
-    num_str = "".join([c for c in val_str if c.isdigit() or c in ".-"])
-    if not num_str: return 0.0
-    
-    val = float(num_str)
-    
-    if comp_type == 'R':
-        if 'k' in val_str: val *= 1000.0
-        if 'm' in val_str and 'mhz' not in val_str: val *= 1000000.0
-    elif comp_type == 'C':
-        if 'u' in val_str or 'μ' in val_str: val *= 1e-6
-        if 'n' in val_str: val *= 1e-9
-        if 'p' in val_str: val *= 1e-12
-        if 'm' in val_str and not 'hz' in val_str: val *= 1e-3
-        
-    return val
+    """Numeric value of a component, via the project-wide parser in values.py.
+
+    Returns None when the value cannot be read. (The old local parser returned
+    0.0, and read "4k7" as 47 kOhm while the synthesizer read it as 4.7 kOhm.)
+    """
+    return values_mod.parse_value(val_str, comp_type)
 
 def format_value(val, comp_type):
     """Converts a float back into a readable string for the TTS."""
@@ -36,7 +33,7 @@ def format_value(val, comp_type):
         return f"{val*1e3:.1f} milli farads"
     return f"{val:.1f}"
 
-def analyze_topology(data):
+def _analyze_topology_core(data):
     comps = data.get('components', [])
     nets = data.get('nets', {})
     
@@ -47,11 +44,17 @@ def analyze_topology(data):
         ref = c['ref']
         ctype = str(c.get('type', ref[0])).upper()
         types[ref] = ctype
-        values[ref] = parse_value(c.get('value', '0'), ctype)
+        if ctype[:1] in ('V', 'B'):
+            continue  # source value is a voltage setpoint, not used in reduction
+        parsed_val = parse_value(c.get('value', ''), ctype)
+        if parsed_val is None and ctype[:1] in ('R', 'C'):
+            return {'status': STATUS_FAULT, 'is_simple': False,
+                    'description': f"Circuit Error: cannot read the value '{c.get('value', '')}' of {ref}."}
+        values[ref] = parsed_val if parsed_val is not None else 0.0
 
     for net_id, nodes in nets.items():
         if len(nodes) == 1:
-            return {'is_simple': False, 'description': f"Circuit Error: {nodes[0]['ref']} has an open connection."}
+            return {'status': STATUS_FAULT, 'is_simple': False, 'description': f"Circuit Error: {nodes[0]['ref']} has an open connection."}
 
     comp_to_nets = {}
     for c in comps:
@@ -68,13 +71,13 @@ def analyze_topology(data):
         # Check for open circuit / floating pins
         expected_pins = 3 if ctype in ('Q', 'U', 'RV') else 2
         if len(pin_nets) < expected_pins:
-            return {'is_simple': False, 'description': f"Circuit Error: {ref} has floating or unconnected pins!"}
+            return {'status': STATUS_FAULT, 'is_simple': False, 'description': f"Circuit Error: {ref} has floating or unconnected pins!"}
             
         nets_set = set(pin_nets.values())
         # --- NEW SHORT CIRCUIT CHECK ---
         # If multiple pins are connected to the same net
         if len(nets_set) < len(pin_nets):
-            return {'is_simple': False, 'description': f"Circuit Error: CRITICAL DANGER: Short circuit detected! Both terminals of {ref} are connected together."}
+            return {'status': STATUS_FAULT, 'is_simple': False, 'description': f"Circuit Error: CRITICAL DANGER: Short circuit detected! Both terminals of {ref} are connected together."}
             
         comp_to_nets[ref] = nets_set
 
@@ -89,7 +92,7 @@ def analyze_topology(data):
                 break
 
     if rails is None:
-        return {'is_simple': False, 'description': 'No valid power source found.'}
+        return {'status': STATUS_NO_SOURCE, 'is_simple': False, 'description': 'No valid power source found.'}
 
     if power_ref in comp_to_nets:
         del comp_to_nets[power_ref]
@@ -181,12 +184,34 @@ def analyze_topology(data):
         readable_val = format_value(final_val, final_type)
         
         if final_type != 'C' and final_val < 0.001:
-            return {'is_simple': False, 'description': "Circuit Error: CRITICAL DANGER: Rail-to-Rail Short circuit detected! The power rails are shorted together."}
+            return {'status': STATUS_FAULT, 'is_simple': False, 'description': "Circuit Error: CRITICAL DANGER: Rail-to-Rail Short circuit detected! The power rails are shorted together."}
         
         desc = ", and ".join(steps) + f". The total equivalent {'resistance' if final_type == 'R' else 'capacitance'} is {readable_val}."
         
         # Remove parentheses for clean TTS speaking
         clean_desc = desc.replace("(", "").replace(")", "")
-        return {'is_simple': True, 'description': clean_desc, 'raw_value': readable_val}
+        return {'status': STATUS_OK, 'is_simple': True, 'description': clean_desc, 'raw_value': readable_val, 'equivalent_value': final_val}
 
-    return {'is_simple': False, 'description': "The circuit is too complex to simplify. Check your wiring."}
+    return {'status': STATUS_NOT_REDUCIBLE, 'is_simple': False, 'description': "The circuit is too complex to simplify. Check your wiring."}
+
+
+def analyze_topology(data):
+    """Analyze a parsed netlist. Never raises.
+
+    Always returns a dict with 'status' (one of the STATUS_* codes),
+    'is_simple' and 'description'. Any internal exception becomes
+    STATUS_ERROR so that a crashing analyzer blocks the build instead of
+    letting it through.
+    """
+    try:
+        result = _analyze_topology_core(data or {})
+    except Exception as e:  # fail closed
+        return {'status': STATUS_ERROR, 'is_simple': False,
+                'description': f"Circuit Error: analysis failed ({type(e).__name__}: {e})."}
+    result.setdefault('status', STATUS_OK if result.get('is_simple') else STATUS_ERROR)
+    return result
+
+
+def is_buildable(analysis) -> bool:
+    """The single gate predicate used by every build path."""
+    return isinstance(analysis, dict) and analysis.get('status') == STATUS_OK

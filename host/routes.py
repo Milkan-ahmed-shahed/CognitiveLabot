@@ -22,6 +22,8 @@ UPLOAD_FOLDER = 'uploads'
 # --- Globals for latest parsed/planned state ---
 LAST_PARSED = None
 LAST_COMPONENT_MAP = None
+UPLOAD_ORIGINAL = None    # last uploaded netlist before any synthesis
+LAST_PLAN = None          # full layout plan incl. ground jumpers (layout_planner.plan_layout)
 
 def _export_netlist(sch_path, net_path):
     cmd = [
@@ -63,127 +65,84 @@ def _load_positions_from_mapping() -> dict:
     return {}
 
 # -------------------------------------------------------------------
-# Ground Slot Auto-Detector (Robust Version)
+# Ground jumper slots
 # -------------------------------------------------------------------
+def _jumper_slots(plan):
+    slots = []
+    for j in (plan or {}).get("jumpers", []):
+        slots.extend([j["gr_slot"], j["board_slot"]])
+    return slots
+
+
 def get_ground_slots(parsed, comp_map):
-    gr_slots = []
-    if not comp_map or not parsed: 
-        return gr_slots
+    """Ground-jumper slots for the current plan.
 
-    # Helper to safely get data whether 'parsed' is an Object or a Dict
-    def get_val(obj, key):
-        if isinstance(obj, dict):
-            return obj.get(key)
-        return getattr(obj, key, None)
+    The jumper is now planned inside layout_planner (inside the grid, checked
+    against occupied slots and mapping.json), not computed afterwards as
+    anchor_row + 2, which could land on the non-existent row 29.
+    Raises layout_planner.PlanningError if no valid plan exists.
+    """
+    if LAST_PLAN is not None and LAST_PLAN.get("placement") == comp_map:
+        return _jumper_slots(LAST_PLAN)
+    plan = layout_planner.plan_layout(parsed, list(_load_positions_from_mapping().keys()) or None)
+    return _jumper_slots(plan)
 
-    nets_data = get_val(parsed, 'nets') or {}
-    comps_data = get_val(parsed, 'components') or []
 
-    # --- STEP 1: Find the Net ID connected to Ground ---
-    ground_net_name = None
-    
-    # Strategy A: Check for explicit Net Names (e.g. "GND", "/GND")
-    for net_name in nets_data.keys():
-        upper = str(net_name).upper()
-        if upper in ["GND", "GROUND", "0", "EARTH", "GR", "COMMON"] or "/GND" in upper:
-            ground_net_name = net_name
-            break
-    
-    # Strategy B: If A failed, check for a "GND" Symbol (Common in Drawing)
-    if not ground_net_name:
-        for comp in comps_data:
-            c_type = comp.get('type') if isinstance(comp, dict) else getattr(comp, 'type', '')
-            c_ref = comp.get('ref') if isinstance(comp, dict) else getattr(comp, 'ref', '')
-            
-            if str(c_type).upper() == 'GND' or 'GND' in str(c_ref).upper():
-                # Find net connected to this GND component
-                for net_name, connections in nets_data.items():
-                    for conn in connections:
-                        # Safety check for connection format
-                        conn_ref = conn.get('ref') if isinstance(conn, dict) else getattr(conn, 'ref', '')
-                        if conn_ref == c_ref:
-                            ground_net_name = net_name
-                            break
-                    if ground_net_name: break
-            if ground_net_name: break
+def _gate_and_plan(netlist, force):
+    """Synthesis -> analysis -> planning -> verification. Fail closed.
 
-    # Strategy C: Check Battery Negative (BT* Pin 2 or -) (Common in Uploads)
-    if not ground_net_name:
-        for comp in comps_data:
-            c_ref = comp.get('ref') if isinstance(comp, dict) else getattr(comp, 'ref', '')
-            # Look for Battery (BT1, BT2...) AND Variable Voltage (V*)
-            if str(c_ref).upper().startswith("BT") or str(c_ref).upper().startswith("V"):
-                # Find net connected to Pin 2 (-)
-                for net_name, connections in nets_data.items():
-                    for conn in connections:
-                        conn_ref = conn.get('ref') if isinstance(conn, dict) else getattr(conn, 'ref', '')
-                        conn_pin = str(conn.get('pin') if isinstance(conn, dict) else getattr(conn, 'pin', ''))
-                        
-                        if conn_ref == c_ref and conn_pin in ["2", "-"]:
-                            ground_net_name = net_name
-                            print(f"⚡ Ground Logic: Inferred Ground from {c_ref} Negative Pin.")
-                            break
-                    if ground_net_name: break
-            if ground_net_name: break
+    Returns (response_dict, http_code). On success also stores the plan in the
+    LAST_* globals; on any failure clears them so /build cannot run a stale plan.
+    """
+    global LAST_PARSED, LAST_COMPONENT_MAP, LAST_PLAN
+    LAST_COMPONENT_MAP, LAST_PLAN = None, None
 
-    if not ground_net_name:
-        print("⚡ Ground Logic: No Ground Net detected (Tried Names, GND Symbols, and Batteries).")
-        return gr_slots
+    inv = _load_inventory_from_mapping()
+    try:
+        synthesized, report = cognitive_synthesizer.synthesize_missing_components(netlist, inv, apply_fixes=force)
+    except Exception as e:
+        return {"status": "error", "message": f"Synthesis failed: {e}"}, 400
+    if report.get("status") == "confirmation_needed":
+        return {"status": "confirmation_needed", "alerts": report.get("alerts", [])}, 200
+    if report.get("status") != "ok":
+        return {"status": "error", "message": report.get("msg", "Synthesis refused the circuit.")}, 400
 
-    # --- STEP 2: Find all OTHER components connected to that Ground Net ---
-    connected_refs = []
-    raw_connections = nets_data[ground_net_name]
-    for conn in raw_connections:
-        c_ref = conn.get('ref') if isinstance(conn, dict) else getattr(conn, 'ref', '')
-        if c_ref:
-            connected_refs.append(c_ref)
+    analysis = circuit_analyzer.analyze_topology(synthesized)
+    if not circuit_analyzer.is_buildable(analysis):
+        return {"status": "error", "message": f"Circuit refused ({analysis.get('status')}): {analysis.get('description')}"}, 400
 
-    # --- STEP 3: Find the lowest physical slot among them ---
-    target_row = -1
-    target_col = "A"
-    found_ground_anchor = False
+    try:
+        slots = list(_load_positions_from_mapping().keys()) or None
+        plan = layout_planner.plan_layout(synthesized, slots)
+    except layout_planner.PlanningError as e:
+        return {"status": "error", "message": f"Planner refused the circuit: {e}"}, 400
+    except Exception as e:
+        return {"status": "error", "message": f"Planner error: {e}"}, 500
 
-    for ref in connected_refs:
-        # Skip the sources themselves (GND symbols, Batteries)
-        if "GND" in str(ref).upper() or "BT" in str(ref).upper() or "V" in str(ref).upper(): 
-            continue
+    LAST_PARSED = synthesized
+    LAST_COMPONENT_MAP = plan["placement"]
+    LAST_PLAN = plan
 
-        # Check this component's position in the map
-        if ref in comp_map:
-            slot = comp_map[ref]
-            try:
-                col = "".join([c for c in str(slot) if c.isalpha()]).upper()
-                digits = "".join([c for c in str(slot) if c.isdigit()])
-                if digits:
-                    r = int(digits)
-                    # We want the lowest component (highest row number)
-                    if r > target_row:
-                        target_row = r
-                        target_col = col
-                        found_ground_anchor = True
-            except:
-                continue
-
-    if not found_ground_anchor:
-        # Previously this returned an empty list and the build proceeded without a
-        # ground connection -- a silent degradation producing an incomplete circuit.
-        # Fail loudly instead, so the spatial validation stage aborts.
-        raise layout_planner.PlanningError(
-            f"Ground net '{ground_net_name}' was resolved but no placed component is "
-            f"mapped to it, so no ground jumper can be anchored. The circuit would be "
-            f"assembled without a ground connection."
-        )
-
-    # --- STEP 4: Calculate Dynamic Jumper (Row + 2) ---
-    ground_row = target_row + 2
-    
-    target_slot_1 = f"GR{ground_row}"        
-    target_slot_2 = f"{target_col}{ground_row}" 
-
-    print(f"⚡ Ground Logic: Grounding '{ground_net_name}' at {target_col}{target_row} -> Jumper at {target_slot_1} & {target_slot_2}")
-    
-    gr_slots.extend([target_slot_1, target_slot_2])
-    return gr_slots
+    ground_slots = _jumper_slots(plan)
+    occupied = sorted(set(list(plan["placement"].values()) + ground_slots))
+    msgs = [m for m in (report.get("msg", ""), analysis.get("description", "")) if m]
+    recognition = None
+    try:
+        import circuit_recognizer
+        recognition = circuit_recognizer.recognize(synthesized)
+        if recognition:
+            msgs.append(f"Recognized Circuit: {recognition['name']}")
+    except Exception as e:
+        print(f"Recognition error: {e}")
+    return {
+        "status": "ok",
+        "component_map": plan["placement"],
+        "occupied_slots": occupied,
+        "ground_slots": ground_slots,
+        "synthesis_report": " | ".join(msgs),
+        "parsed_netlist": synthesized,
+        "recognized_circuit": recognition,
+    }, 200
 
 def _ground_slots_or_empty(parsed, comp_map):
     """Ground slots for collision-avoidance use only.
@@ -217,7 +176,7 @@ def go_home():
 
 @bp.route('/upload', methods=['POST'])
 def upload():
-    global LAST_PARSED, LAST_COMPONENT_MAP
+    global LAST_PARSED, LAST_COMPONENT_MAP, UPLOAD_ORIGINAL
     
     # Check if this is a 'forced' apply (user confirmed synthesis)
     force = request.form.get('force') == 'true'
@@ -249,73 +208,15 @@ def upload():
     if not parsed:
         return jsonify({"status": "error", "message": "Parse failed."}), 500
 
-    inv = _load_inventory_from_mapping()
-    
-    # --- COGNITIVE SYNTHESIS CHECK ---
-    # analyze only if force=False; apply fixes if force=True
-    synthesized, report_data = cognitive_synthesizer.synthesize_missing_components(parsed, inv, apply_fixes=True)
-    
-    # If synthesis found issues and we haven't forced it yet, ask for confirmation
-    if report_data.get("status") == "confirmation_needed":
-        return jsonify({
-            "status": "confirmation_needed",
-            "alerts": report_data.get("alerts", []),
-            "parsed_netlist": parsed 
-        })
-    # ---------------------------------
+    if force:
+        # Re-run on the ORIGINAL drawing the operator just confirmed, never on a
+        # netlist that was already rewritten.
+        parsed = UPLOAD_ORIGINAL or parsed
+    else:
+        UPLOAD_ORIGINAL = parsed
+    resp, code = _gate_and_plan(parsed, force)
+    return jsonify(resp), code
 
-    try:
-        component_to_slot_map = layout_planner.generate_placement_plan(synthesized)
-    except Exception as e:
-        return jsonify({"status": "error", "message": f"Planner error: {e}"}), 500
-
-    LAST_PARSED = synthesized
-    LAST_COMPONENT_MAP = component_to_slot_map
-
-    # 1. Get standard component slots
-    occupied_slots = list(component_to_slot_map.values())
-    
-    # 2. Add the dynamic Ground Jumper slots
-    try:
-        ground_slots = get_ground_slots(LAST_PARSED, LAST_COMPONENT_MAP)
-    except layout_planner.PlanningError as e:
-        return jsonify({"status": "error", "message": f"Ground resolution error: {e}"}), 500
-    occupied_slots.extend(ground_slots)
-
-    # 3. Sort and unique
-    occupied_slots = sorted(set(occupied_slots))
-
-    # --- NEW: Short/Open Circuit & Recognition Check ---
-    final_report = report_data.get("msg", "")
-    extra_msgs = []
-    try:
-        # Check for shorts/opens
-        analysis = circuit_analyzer.analyze_topology(LAST_PARSED)
-        if "Circuit Error" in analysis.get('description', '') or "Short circuit" in analysis.get('description', '') or "CRITICAL DANGER" in analysis.get('description', ''):
-            extra_msgs.append(analysis['description'])
-            
-        # Recognize circuit (Diode Bridge, etc.)
-        import circuit_recognizer
-        recognition = circuit_recognizer.recognize(LAST_PARSED)
-        if recognition:
-            extra_msgs.append(f"Recognized Circuit: {recognition['name']}")
-    except Exception as e:
-        print(f"Analysis error: {e}")
-
-    if extra_msgs:
-        combined = " | ".join(extra_msgs)
-        final_report = f"{final_report} | {combined}" if final_report else combined
-    # ---------------------------------------------------
-    import circuit_recognizer
-
-    return jsonify({
-        "status": "ok",
-        "occupied_slots": occupied_slots,
-        "ground_slots": ground_slots,
-        "synthesis_report": final_report,
-        "parsed_netlist": parsed,
-        "recognized_circuit": circuit_recognizer.recognize(parsed)
-    })
 @bp.route('/measure_single_net', methods=['POST'])
 def measure_single_net():
     global LAST_PARSED, LAST_COMPONENT_MAP
@@ -403,78 +304,17 @@ def apply_designer_plan():
     # Handle wrapped vs unwrapped payload (depends on JS implementation)
     if "netlist" in payload:
         netlist_data = payload["netlist"]
-        force = payload.get("force", True)  # <-- Changed to True
+        force = bool(payload.get("force", False))  # advisory by default
     else:
         netlist_data = payload
-        force = True  # <-- Changed to True
+        force = False
 
     if not isinstance(netlist_data.get("components"), list) or not isinstance(netlist_data.get("nets"), dict):
         return jsonify({"status": "error", "message": "Invalid netlist payload."}), 400
 
-    inv = _load_inventory_from_mapping()
-    
-    # --- COGNITIVE SYNTHESIS CHECK ---
-    synthesized, report_data = cognitive_synthesizer.synthesize_missing_components(netlist_data, inv, apply_fixes=force)
-    
-    if report_data.get("status") == "confirmation_needed":
-        return jsonify({
-            "status": "confirmation_needed",
-            "alerts": report_data.get("alerts", [])
-        })
-    # ---------------------------------
+    resp, code = _gate_and_plan(netlist_data, bool(force))
+    return jsonify(resp), code
 
-    try:
-        component_to_slot_map = layout_planner.generate_placement_plan(synthesized)
-    except Exception as e:
-        return jsonify({"status": "error", "message": f"Planner error: {e}"}), 500
-
-    LAST_PARSED = synthesized
-    LAST_COMPONENT_MAP = component_to_slot_map
-
-    # 1. Get standard component slots
-    occupied_slots = list(component_to_slot_map.values())
-    
-    # 2. Add the dynamic Ground Jumper slots
-    try:
-        ground_slots = get_ground_slots(LAST_PARSED, LAST_COMPONENT_MAP)
-    except layout_planner.PlanningError as e:
-        return jsonify({"status": "error", "message": f"Ground resolution error: {e}"}), 500
-    occupied_slots.extend(ground_slots)
-
-    # 3. Sort and unique
-    occupied_slots = sorted(set(occupied_slots))
-    
-    # --- NEW: Short/Open Circuit & Recognition Check ---
-    final_report = report_data.get("msg", "")
-    extra_msgs = []
-    try:
-        # Check for shorts/opens
-        analysis = circuit_analyzer.analyze_topology(LAST_PARSED)
-        if "Circuit Error" in analysis.get('description', '') or "Short circuit" in analysis.get('description', '') or "CRITICAL DANGER" in analysis.get('description', ''):
-            extra_msgs.append(analysis['description'])
-            
-        # Recognize circuit (Diode Bridge, etc.)
-        import circuit_recognizer
-        recognition = circuit_recognizer.recognize(LAST_PARSED)
-        if recognition:
-            extra_msgs.append(f"Recognized Circuit: {recognition['name']}")
-    except Exception as e:
-        print(f"Analysis error: {e}")
-
-    if extra_msgs:
-        combined = " | ".join(extra_msgs)
-        final_report = f"{final_report} | {combined}" if final_report else combined
-    # ---------------------------------------------------
-    import circuit_recognizer
-    
-    return jsonify({
-        "status": "ok",
-        "component_map": component_to_slot_map,
-        "occupied_slots": occupied_slots,
-        "ground_slots": ground_slots,
-        "synthesis_report": final_report,
-        "recognized_circuit": circuit_recognizer.recognize(LAST_PARSED)
-    })
 @bp.route('/announce_topology', methods=['POST'])
 def announce_topology():
     global LAST_PARSED
@@ -501,28 +341,28 @@ def build():
     if LAST_PARSED is None or LAST_COMPONENT_MAP is None:
         return jsonify({"status": "error", "message": "No design loaded. Upload or apply a plan first."}), 400
 
-    # --- Pre-build Safety Check ---
+    # --- Pre-build Safety Check (fail closed) ---
+    # Re-run every check on the stored plan. Any failure, including an
+    # exception inside a check, refuses the build before the robot moves.
+    analysis = circuit_analyzer.analyze_topology(LAST_PARSED)
+    if not circuit_analyzer.is_buildable(analysis):
+        return jsonify({"status": "error",
+                        "message": f"Build Aborted! ({analysis.get('status')}) {analysis.get('description')}"}), 400
+    if LAST_PLAN is None or LAST_PLAN.get("placement") != LAST_COMPONENT_MAP:
+        return jsonify({"status": "error", "message": "Build Aborted! No verified layout plan. Re-apply the circuit."}), 400
     try:
-        analysis = circuit_analyzer.analyze_topology(LAST_PARSED)
-        desc = analysis.get('description', '')
-        if "Circuit Error" in desc or "Short circuit" in desc or "CRITICAL DANGER" in desc:
-            return jsonify({
-                "status": "error", 
-                "message": f"Build Aborted! {desc} Please fix the circuit first."
-            }), 400
+        layout_planner.verify_plan(LAST_PARSED, LAST_PLAN, list(_load_positions_from_mapping().keys()) or None)
     except Exception as e:
-        print(f"[build] Pre-check failed: {e}")
+        return jsonify({"status": "error", "message": f"Build Aborted! Layout verification failed: {e}"}), 400
+    plan_for_build = LAST_PLAN
     # -----------------------------------
 
     def _run_build():
         try:
-            robot_controller.announce_components(LAST_PARSED, LAST_COMPONENT_MAP)
-            try:
-                analysis = circuit_analyzer.analyze_topology(LAST_PARSED)
+            result = robot_controller.announce_components(
+                LAST_PARSED, LAST_COMPONENT_MAP, ground_jumpers=plan_for_build.get("jumpers", []))
+            if (result or {}).get("status") == "ok":
                 robot_controller.announce_text(analysis.get('description', 'Build analysis complete.'))
-            except Exception as e:
-                print(f"[build] Analysis failed: {e}")
-                robot_controller.announce_text('Build sequence initiated.')
         except Exception as e:
             print(f"[build] Background build failed: {e}")
 
@@ -573,9 +413,11 @@ def save_to_library():
 
 @bp.route('/reset_system', methods=['POST'])
 def reset_system():
-    global LAST_PARSED, LAST_COMPONENT_MAP
+    global LAST_PARSED, LAST_COMPONENT_MAP, LAST_PLAN, UPLOAD_ORIGINAL
     LAST_PARSED = None
     LAST_COMPONENT_MAP = None
+    LAST_PLAN = None
+    UPLOAD_ORIGINAL = None
     try:
         robot_controller.reset_memory()
         

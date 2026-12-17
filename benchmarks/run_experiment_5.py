@@ -21,7 +21,7 @@ import os
 import random
 import statistics
 from typing import Dict, Set
-from layout_planner import generate_placement_plan, COLUMNS, MAX_ROW_ODD
+from layout_planner import plan_layout, COLUMNS, MAX_ROW_ODD, FIRST_PART_ROW, ROW_STEP, PlanningError
 from bench_provenance import print_header
 
 
@@ -45,11 +45,9 @@ def load_calibrated_slots() -> Set[str]:
 
 CALIBRATED_SLOTS = load_calibrated_slots()
 
-# The net-walking planner advances one row per component unconditionally
-# (current_row += ROW_STEP for every placement after the first) and uses odd
-# rows only, for gripper clearance. A plan of N components therefore occupies N
-# distinct odd rows regardless of how many columns are free, so the binding
-# capacity constraint is row depth, not the 10-column width. With rows 1..28
+# The planner gives every part (and the ground jumper) its own odd row, for
+# gripper clearance, so the binding capacity constraint is row depth, not the
+# 10-column width. With rows 1..28
 # calibrated in mapping.json, the usable odd rows are 1, 3, ..., 27.
 _BOARD_ROWS = sorted({int("".join(ch for ch in s if ch.isdigit()))
                       for s in CALIBRATED_SLOTS
@@ -57,8 +55,9 @@ _BOARD_ROWS = sorted({int("".join(ch for ch in s if ch.isdigit()))
 MAX_BOARD_ROW = max(_BOARD_ROWS) if _BOARD_ROWS else MAX_ROW_ODD
 # Addressable single-component slot keys on odd rows across all columns.
 TOTAL_SLOTS = len(COLUMNS) * ((MAX_BOARD_ROW + 1) // 2)
-# Components placeable in one plan, given one row per component.
-PLAN_CAPACITY = (MAX_BOARD_ROW + 1) // 2
+# Parts placeable in one plan: one odd row each from FIRST_PART_ROW, and one
+# more row for the ground jumper (row 1 is the notional supply slot).
+PLAN_CAPACITY = (MAX_ROW_ODD - FIRST_PART_ROW) // ROW_STEP + 1 - 1
 
 E12_VALUES = ["100", "120", "150", "180", "220", "270", "330", "390",
               "470", "560", "680", "820", "1k", "1.2k", "1.5k", "1.8k",
@@ -106,6 +105,11 @@ def generate_random_netlist(n_components: int, max_series: int = 9) -> Dict:
         nets.setdefault(net_in, []).append({"ref": ref, "pin": "1"})
         nets.setdefault(net_out, []).append({"ref": ref, "pin": "2"})
 
+    # Off-board supply across the chain: positive at the far end, negative = GND.
+    components.append({"ref": "V1", "type": "V", "value": "10V"})
+    nets.setdefault(f"Net_{series_count}", []).append({"ref": "V1", "pin": "1"})
+    nets["GND"].append({"ref": "V1", "pin": "2"})
+
     # Shuffle the component list order
     random.shuffle(components)
 
@@ -115,7 +119,7 @@ def run_benchmark():
     # Sized to the planner's real ceiling of PLAN_CAPACITY components per plan.
     # Benchmarking beyond it would time plans that name uncalibrated slots and
     # therefore cannot be executed on the physical board.
-    test_sizes = [2, 5, 8, 11, PLAN_CAPACITY]
+    test_sizes = [2, 5, 8, 10, PLAN_CAPACITY]
     iterations = 500
 
     print_header(
@@ -124,7 +128,7 @@ def run_benchmark():
         measured_modules=("layout_planner",))
     print(f"Calibrated board slot keys in mapping.json: {len(CALIBRATED_SLOTS)}")
     print(f"Addressable odd-row slots (10 cols x rows 1..{MAX_BOARD_ROW}): {TOTAL_SLOTS}")
-    print(f"Components placeable per plan (one row each): {PLAN_CAPACITY}\n")
+    print(f"Parts placeable per plan (one row each, plus one row for the ground jumper): {PLAN_CAPACITY}\n")
 
     results = []
 
@@ -140,10 +144,15 @@ def run_benchmark():
             sys.stdout = io.StringIO()
             try:
                 start_time = time.perf_counter()
-                plan = generate_placement_plan(netlist)
+                try:
+                    full = plan_layout(netlist, sorted(CALIBRATED_SLOTS) or None)
+                except PlanningError:
+                    full = None
                 end_time = time.perf_counter()
             finally:
                 sys.stdout = old_stdout
+            plan = {} if full is None else {r: s for r, s in full["placement"].items() if r != "V1"}
+            jumper_slots = [] if full is None else [x for j in full["jumpers"] for x in (j["gr_slot"], j["board_slot"])]
 
             elapsed_ms = (end_time - start_time) * 1000.0
             timings.append(elapsed_ms)
@@ -154,7 +163,7 @@ def run_benchmark():
                 # Physical realisability is the stricter and more meaningful
                 # check: every assigned slot must exist in mapping.json, or the
                 # orchestrator cannot resolve it to a gantry coordinate.
-                if CALIBRATED_SLOTS and all(s in CALIBRATED_SLOTS for s in plan.values()):
+                if CALIBRATED_SLOTS and all(s in CALIBRATED_SLOTS for s in list(plan.values()) + jumper_slots):
                     realisable += 1
 
         # Compute statistics
@@ -211,7 +220,7 @@ def run_benchmark():
             sys.stdout = io.StringIO()
             try:
                 t0 = time.perf_counter()
-                generate_placement_plan(netlist, enforce_bounds=False)
+                plan_layout(netlist, enforce_bounds=False)
                 t1 = time.perf_counter()
             finally:
                 sys.stdout = old_stdout

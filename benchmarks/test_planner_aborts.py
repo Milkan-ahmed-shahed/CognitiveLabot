@@ -10,6 +10,9 @@ validation gate to pass a plan the gantry cannot execute correctly:
                         in mapping.json, so the slot was unreachable.
   3. realizability    - every slot key a passing plan emits must exist in the
                         calibrated coordinate file.
+  4. ground jumper     - the jumper is counted in the capacity and planned
+                        inside the grid. At capacity the old rule put it on
+                        row 29, which does not exist (review comment 4).
 
 Runs without hardware.  Usage:  python test_planner_aborts.py
 """
@@ -27,9 +30,10 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 import layout_planner
-from layout_planner import PlanningError, COLUMNS, MAX_ROW_ODD, ROW_STEP
+from layout_planner import PlanningError, COLUMNS, MAX_ROW_ODD, ROW_STEP, FIRST_PART_ROW
 
-M_MAX = (MAX_ROW_ODD + 1) // ROW_STEP
+# Slots per build for parts AND ground jumpers (row 1 is the notional supply).
+M_MAX = (MAX_ROW_ODD - FIRST_PART_ROW) // ROW_STEP + 1
 failures = []
 
 
@@ -108,13 +112,41 @@ for n in (2, 5, 8, len(COLUMNS) - 1):
         check(f"series n={n}: assigned/unique/realizable", False,
               f"{type(e).__name__}: {e}")
 
+def full_plan(netlist):
+    return layout_planner.plan_layout(netlist, list(positions.keys()))
+
+
+def all_slots(pl):
+    out = list(pl["placement"].values())
+    for j in pl["jumpers"]:
+        out += [j["gr_slot"], j["board_slot"]]
+    return out
+
+
 try:
-    p = plan(parallel_bank(M_MAX - 1))
-    missing = [s for s in p.values() if s not in positions]
-    check(f"parallel n={M_MAX-1} at capacity: realizable", not missing,
-          f"{len(p)} slots" + (f", missing: {missing}" if missing else ""))
+    pl = full_plan(parallel_bank(M_MAX - 1))
+    slots = all_slots(pl)
+    missing = [s for s in slots if s not in positions]
+    jrow = pl["jumpers"][0]["row"]
+    check(f"parallel n={M_MAX-1} + jumper at capacity: realizable, jumper on row {jrow}",
+          not missing and len(slots) == len(set(slots)) and jrow <= MAX_ROW_ODD,
+          f"{len(slots)} slots" + (f", missing: {missing}" if missing else ""))
 except Exception as e:
     check(f"parallel n={M_MAX-1} at capacity: realizable", False, f"{type(e).__name__}: {e}")
+
+print("\n3b) ground jumper boundary (review comment 4)")
+try:
+    full_plan(parallel_bank(M_MAX))
+    check(f"parallel n={M_MAX}: no row left for the jumper -> refused", False, "no exception raised")
+except PlanningError as e:
+    check(f"parallel n={M_MAX}: no row left for the jumper -> refused", True, str(e)[:60])
+
+ok = True
+for n in range(1, len(COLUMNS)):
+    pl = full_plan(series_chain(n))
+    slots = all_slots(pl)
+    ok &= all(s in positions for s in slots) and len(slots) == len(set(slots))
+check("series n=1..9: jumper slots calibrated and never collide with parts", ok)
 
 # --- 4. MAX_ROW_ODD agrees with the calibrated coordinate file ------------------
 print("\n4) MAX_ROW_ODD matches mapping.json")

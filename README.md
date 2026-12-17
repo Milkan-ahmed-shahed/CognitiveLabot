@@ -4,9 +4,9 @@
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
 [![Hardware: STM32F103](https://img.shields.io/badge/Hardware-STM32F103-blue.svg)](https://www.st.com/en/microcontrollers-microprocessors/stm32f103.html)
 
-Official implementation of the paper:  
+Source code for the manuscript (in preparation):  
 **"Cognitive Labot: A Netlist-Driven Autonomous Pipeline for Robotic Breadboard Circuit Assembly"**  
-*Md. Milkan Ahmed Shahed, Md. Julkar Naim Antor, Md. Sadakat Rahman Suharto, Sadia Islam Nupur, and Prof. S. M. Lutful Kabir.*  
+*Md. Milkan Ahmed Shahed, Md. Julkar Naim Antar, Md. Sadakat Rahman Suharto, Sadia Islam Nupur, and Prof. S. M. Lutful Kabir.*  
 Department of Electrical and Electronic Engineering, United International University, Dhaka, Bangladesh.
 
 ---
@@ -18,9 +18,9 @@ The core mission of **Cognitive Labot** is to **democratize hands-on engineering
 In many institutions around the world, students lack access to physical electronics laboratories, specialized breadboards, and precision test equipment due to high costs and geographic barriers. While circuit simulators (e.g., SPICE) provide basic theoretical familiarity, they cannot replace the critical practical learning gained from interacting with real physical components, dealing with real-world tolerances, and diagnosing physical hardware faults. Traditional remote laboratories only offer fixed, pre-wired relay matrices that restrict experimentation to rigid, predetermined configurations.
 
 **Cognitive Labot transforms remote engineering education** by offering a fully autonomous, low-cost (~USD 365 BOM) robotic pipeline:
-* **True Hands-On Remote Access:** Students in remote institutions can design arbitrary schematics in KiCad or directly through the web canvas editor from their browser.
-* **Autonomous Physical Construction:** The robotic gantry automatically picks discrete passive components from calibrated trays, places them onto a magnetic breadboard, and completes physical circuit assembly in real time.
-* **Live In-Situ Characterization:** Autonomous multimeter probes engage circuit nodes to take genuine electrical measurements and stream real-world readings back to the student.
+* **Hands-On Remote Access:** Students can draw a circuit in KiCad or in the browser canvas editor. The current board builds series-parallel resistor circuits of the "chain of parallel banks" type (see *Scope* below); other circuits are refused with an explanation.
+* **Robotic Physical Construction:** The gantry picks components from calibrated trays and places them on a magnetic breadboard, including the ground jumper. Every plan is checked before the robot moves: the board's connections are re-derived from the slot positions and compared with the drawn circuit.
+* **Robot-Positioned Measurement:** The robot places the multimeter probes on the selected nodes. Readings are currently taken by the operator from the meter display; there is no digital meter readout yet, and probe return to storage is not yet reliable.
 * **Affordable & Replicable:** Built using accessible off-the-shelf components (NEMA 17 steppers, STM32F103, 3D-printed chassis, and a Raspberry Pi), empowering under-resourced schools to deploy state-of-the-art laboratory facilities at a fraction of commercial costs.
 
 ---
@@ -30,9 +30,9 @@ In many institutions around the world, students lack access to physical electron
 Cognitive Labot is a low-cost autonomous robotic system that translates a digital circuit schematic into a physically assembled and electrically characterized breadboard circuit. The platform executes a six-stage pipeline:
 1. **KiCad Netlist Parser:** Converts S-expression netlists into labeled bipartite graphs $G = (C \cup N, E)$ in $\mathcal{O}(L)$ time.
 2. **Circuit Reasoner:** Graph-based fault detection (open circuits, self-shorts, floating pins) and series-parallel graph reduction for topology identification.
-3. **Inventory-Aware Synthesizer:** Automatic pairwise search for equivalent series/parallel component replacements from available tray inventory.
-4. **Constraint-Aware Layout Planner:** Net-walking traversal onto physical coordinates with built-in source-safety rules.
-5. **Staged Safety Validation Gate:** Six-stage logical check gating all hardware motion prior to execution.
+3. **Inventory-Aware Synthesizer:** Pairwise series/parallel search with stock reserved across the whole circuit and one 5 % error limit for every substitution. Substitutions are applied only after the operator confirms them.
+4. **Net-to-Rail Layout Planner:** Assigns every net to a breadboard rail by exhaustive search, plans the ground jumper inside the grid, and verifies the physical connectivity after placement (union-find over rails). Circuits that the board cannot realise are refused, never built differently.
+5. **Fail-Closed Validation Gate:** Synthesis, analysis, planning and verification must all return OK, and a robot-side pre-flight check covers stock and calibration, before the first motion command. Any error, including an exception inside a check, blocks the build.
 6. **Cartesian Motion Controller:** Bare-metal STM32F103 firmware executing hardware-timer-synchronized Bresenham diagonal interpolation with trapezoidal velocity profiling and glitch-free PWM gating.
 
 ---
@@ -114,26 +114,26 @@ The verification experiments reported in Section XII can be executed directly fr
   ```bash
   python benchmarks/test_planner_aborts.py
   ```
+* **Every series-parallel network up to 6 resistors: built exactly as drawn, or refused (checked by exact nodal analysis and exhaustive search):**
+  ```bash
+  python benchmarks/test_planner_topologies.py 6
+  ```
+* **Fault injection: 16 faults through the real routes, zero MOVE commands reach the STM32:**
+  ```bash
+  python benchmarks/test_gate_fault_injection.py
+  ```
+* **Synthesizer and value parser (stock reservation, error limit, 4k7 notation):**
+  ```bash
+  python benchmarks/test_synthesizer.py
+  ```
+
+### Scope of the current board
+Each part bridges two neighbouring rails and there are no rail-to-rail jumpers, so each net can meet at most two other nets. The board therefore builds series chains, parallel banks and their combinations in a chain (e.g. `R1 + (R2 || R3) + R4`). Ladders, `R1 || (R2 + R3)` and bridge circuits are refused. One build holds up to 13 slots (parts plus the ground jumper).
 
 > *Note:* Section XII-D (Table VII / Table VIII) reports physical hardware placement and insertion reliability evaluated live on the Cartesian robotic gantry testbed.
 
 ### 3. Firmware Compilation (STM32F103)
 Open `firmware/stm32f103/` in **STM32CubeIDE**, build the project (`Release` configuration), and flash the `.bin` or `.hex` to the STM32F103 board via ST-Link.
-
----
-
-## 📜 Citation
-
-If you use this codebase or refer to Cognitive Labot in your research, please cite:
-
-```bibtex
-@article{shahed2026cognitivelabot,
-  author={Shahed, Md. Milkan Ahmed and Antor, Md. Julkar Naim and Suharto, Md. Sadakat Rahman and Nupur, Sadia Islam and Kabir, S. M. Lutful},
-  title={Cognitive Labot: A Netlist-Driven Autonomous Pipeline for Robotic Breadboard Circuit Assembly},
-  journal={IEEE Access},
-  year={2026}
-}
-```
 
 ---
 

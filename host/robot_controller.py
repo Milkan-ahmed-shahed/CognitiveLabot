@@ -12,6 +12,8 @@ from types import SimpleNamespace
 import time
 from typing import Dict, Optional, Tuple, List, Set
 
+import values
+
 # Low-level CNC control primitives
 from cnc_control import (
     open_serial,
@@ -171,9 +173,23 @@ def _ref_prefix(ref: str) -> str:
     return letters.upper()
 
 
-def _find_inventory_pick_slot(comp_type: str, value: str) -> Optional[str]:
+def _same_value(comp_type: str, a: str, b: str) -> bool:
+    """Numeric comparison for R/C (so "4.7k" matches a tray labelled "4k7"),
+    string comparison otherwise."""
+    if comp_type in ("R", "C"):
+        va, vb = values.parse_value(a, comp_type), values.parse_value(b, comp_type)
+        if va is not None and vb is not None:
+            return abs(va - vb) <= 1e-6 * max(abs(va), abs(vb), 1e-15)
+    return _norm(a) == _norm(b)
+
+
+def _find_inventory_pick_slot(comp_type: str, value: str, counts: Optional[Dict[str, int]] = None) -> Optional[str]:
+    """Tray slot holding a part of this type and value with stock left.
+
+    `counts` (optional) overrides the live counts; the pre-flight check uses it
+    to simulate the whole build before anything moves.
+    """
     t = (comp_type or "").strip().upper()
-    v = _norm(value)
 
     best = None
     for slot, meta in (inventory or {}).items():
@@ -181,16 +197,67 @@ def _find_inventory_pick_slot(comp_type: str, value: str) -> Optional[str]:
             continue
         if str(meta.get("type", "")).strip().upper() != t:
             continue
-        if _norm(str(meta.get("value", ""))) != v:
+        if not _same_value(t, str(value), str(meta.get("value", ""))):
             continue
         try:
-            if int(meta.get("count", 0)) <= 0:
+            left = counts[slot] if counts is not None and slot in counts else int(meta.get("count", 0))
+            if left <= 0:
                 continue
         except Exception:
             continue
         if best is None or str(slot) < str(best):
             best = slot
     return best
+
+
+def _preflight_build(components: List[Dict], component_map: Dict, ground_jumpers: List[Dict]) -> List[str]:
+    """Check the WHOLE build before the first motion. Returns a list of problems.
+
+    Covers every reason the build loop would otherwise skip a part or stop
+    halfway: missing destination slot, uncalibrated slot, no stock (counting
+    parts already used earlier in this build), uncalibrated tray slot,
+    unreadable supply voltage, missing or uncalibrated ground-jumper slots.
+    """
+    problems: List[str] = []
+    sim_counts: Dict[str, int] = {}
+    for slot, meta in (inventory or {}).items():
+        try:
+            sim_counts[slot] = int((meta or {}).get("count", 0))
+        except Exception:
+            sim_counts[slot] = 0
+    for comp in components:
+        ref = (comp or {}).get("ref")
+        value = (comp or {}).get("value", "")
+        if not ref:
+            problems.append("a component has no reference designator")
+            continue
+        prefix = _ref_prefix(ref)
+        if prefix in ("VK", "V", "BT"):
+            if _parse_voltage_value(value) is None:
+                problems.append(f"supply {ref} has an unreadable voltage '{value}'")
+            continue
+        if prefix.startswith("GND"):
+            continue
+        dest = component_map.get(ref)
+        if not dest:
+            problems.append(f"{ref} has no destination slot")
+        elif dest not in positions:
+            problems.append(f"{ref}: slot {dest} is not calibrated in mapping.json")
+        inv_slot = _find_inventory_pick_slot(prefix[:1], str(value), sim_counts)
+        if not inv_slot:
+            problems.append(f"{ref} ({value}): not enough stock in the trays")
+            continue
+        sim_counts[inv_slot] -= 1
+        if inv_slot not in positions:
+            problems.append(f"{ref}: tray slot {inv_slot} is not calibrated in mapping.json")
+    for j in ground_jumpers or []:
+        for key in ("gr_slot", "board_slot"):
+            if j.get(key) not in positions:
+                problems.append(f"ground jumper slot {j.get(key)} is not calibrated in mapping.json")
+    for park in ("GR1", "GR3"):
+        if ground_jumpers and park not in positions:
+            problems.append(f"ground jumper parking slot {park} is not calibrated")
+    return problems
 
 
 # ---------------- VK interpolation ----------------
@@ -645,7 +712,33 @@ def _pick_anchor_for_ground_net(ground_net_name: str, parsed_netlist: Dict, comp
         return None
     return best_ref, best_col, best_row
 
-def announce_components(data: Dict, component_map: Dict) -> None:
+def _abort_build(reason: str) -> Dict[str, str]:
+    msg = f"Build aborted: {reason}"
+    print("❌ " + msg)
+    try:
+        say(msg)
+    except Exception:
+        pass
+    try:
+        _safe_return_home()
+    except Exception:
+        pass
+    return {"status": "error", "message": msg}
+
+
+def announce_components(data: Dict, component_map: Dict, ground_jumpers: Optional[List[Dict]] = None) -> Dict[str, str]:
+    """Execute a verified build plan.
+
+    Fail-closed behaviour (IEEE Access review, comment 2):
+      * the whole build is checked by _preflight_build() before the first
+        motion; any problem aborts with zero moves;
+      * any later failure (motion error, missing pose, ground jumper failure)
+        aborts the build, returns the gantry home and never announces
+        "Build complete";
+      * the ground jumper slots come from the planner (ground_jumpers), which
+        has already checked them against the grid and the occupied slots.
+    Returns {"status": "ok"|"error", "message": ...}.
+    """
     _refresh_positions_and_inventory()
 
     voltage_map = _load_voltage_map()
@@ -654,10 +747,17 @@ def announce_components(data: Dict, component_map: Dict) -> None:
     PLACEMENT_HISTORY = []
     placed_components = []
 
+    components = data.get("components", []) or []
+    jumpers = list(ground_jumpers or [])
+
+    problems = _preflight_build(components, component_map, jumpers)
+    if problems:
+        return _abort_build("; ".join(problems))
+
     counts = data.get("counts", {})
     try:
         if not counts:
-            say("Starting build. No components found in netlist.")
+            say("Starting build.")
         else:
             parts = ["Starting build. The required components are"]
             for code, count in counts.items():
@@ -667,249 +767,80 @@ def announce_components(data: Dict, component_map: Dict) -> None:
     except Exception:
         pass
 
-    components = data.get("components", []) or []
-
     for comp in components:
         ref = (comp or {}).get("ref")
         value = (comp or {}).get("value", "")
-        if not ref:
-            print("⚠️ Component entry missing 'ref'; skipping.")
-            continue
-
         prefix = _ref_prefix(ref)
 
         if prefix in ("VK", "V", "BT"):
             try:
                 say("Adjusting variable voltage knob.")
                 target_v = _parse_voltage_value(value)
-                if target_v is None:
-                    print(f"⚠️ VK {ref} has invalid value '{value}'; skipping knob turn.")
-                    continue
-
                 target_angle = interpolate_voltage_angle(float(target_v), voltage_map)
-
                 if pca:
                     pca.set_servo_angle(15, float(target_angle))
                     time.sleep(0.5)
-
                 PLACEMENT_HISTORY.append({
-                    "src": "VK_SERVO",
-                    "dst": "VK_SERVO",
-                    "inv_slot": None,
-                    "inv_delta": None,
-                    "ref": ref,
-                    "type": "KNOB_TURN",
-                    "target_v": float(target_v),
-                    "target_angle": float(target_angle),
-                    "value": value
+                    "src": "VK_SERVO", "dst": "VK_SERVO", "inv_slot": None, "inv_delta": None,
+                    "ref": ref, "type": "KNOB_TURN", "target_v": float(target_v),
+                    "target_angle": float(target_angle), "value": value,
                 })
             except Exception as e:
-                print(f"⚠️ VK knob turn failed: {e}")
+                return _abort_build(f"supply voltage knob failed for {ref}: {e}")
             continue
 
-        dest_slot = component_map.get(ref)
-        if not dest_slot:
-            warn = f"Warning: No destination slot computed for {ref}. Skipping."
-            print("⚠️ " + warn)
-            try:
-                say(warn)
-            except Exception:
-                pass
-            continue
+        if prefix.startswith("GND"):
+            continue  # ground symbols are realised by the ground jumper
 
-        dest_pose = positions.get(dest_slot)
-        if not dest_pose:
-            warn = f"Warning: Destination slot {dest_slot} missing in mapping.json for {ref}. Skipping."
-            print("⚠️ " + warn)
-            try:
-                say(warn)
-            except Exception:
-                pass
-            continue
-
+        dest_slot = component_map[ref]
+        dest_pose = positions[dest_slot]
         comp_type = prefix[:1]
-
-        if prefix.startswith("BT") or prefix.startswith("V") or prefix.startswith("GND"):
-            source_pose = positions.get(ref)
-            if not source_pose:
-                warn = f"Source '{ref}' not found in positions for {ref}. Skipping."
-                print("⚠️ " + warn)
-                try:
-                    say(warn)
-                except Exception:
-                    pass
-                continue
-
-            try:
-                say(f"Picking {ref} from {ref}")
-                perform_pick(source_pose)
-                say(f"Placing {ref} at grid slot {dest_slot}")
-                perform_place(dest_pose)
-
-                PLACEMENT_HISTORY.append({
-                    "src": ref,
-                    "dst": dest_slot,
-                    "inv_slot": None,
-                    "inv_delta": None,
-                    "ref": ref,
-                    "type": prefix
-                })
-                placed_components.append(ref)
-            except MovementError as e:
-                err = f"Motion error while handling {ref}: {e}. Aborting build."
-                print("❌ " + err)
-                try:
-                    say(err)
-                except Exception:
-                    pass
-                try:
-                    _safe_return_home()
-                except Exception:
-                    pass
-                break
-            except Exception as e:
-                err = f"Unexpected error with {ref}: {e}. Aborting build."
-                print("❌ " + err)
-                try:
-                    say(err)
-                except Exception:
-                    pass
-                try:
-                    _safe_return_home()
-                except Exception:
-                    pass
-                break
-
-            continue
-
         inv_slot = _find_inventory_pick_slot(comp_type, str(value))
-        if not inv_slot:
-            warn = f"No inventory match for {ref} type={comp_type} value='{value}'. Skipping."
-            print("⚠️ " + warn)
-            try:
-                say(warn)
-            except Exception:
-                pass
-            continue
-
-        source_pose = positions.get(inv_slot)
-        if not source_pose:
-            warn = f"Inventory slot '{inv_slot}' has no calibrated position in mapping.json. Skipping {ref}."
-            print("⚠️ " + warn)
-            try:
-                say(warn)
-            except Exception:
-                pass
-            continue
-
-        try:
-            inventory[inv_slot]["count"] = int(inventory[inv_slot].get("count", 0)) - 1
-        except Exception:
-            inventory[inv_slot]["count"] = 0
+        if not inv_slot or inv_slot not in positions:
+            return _abort_build(f"no stock or tray position for {ref} ({value})")
+        source_pose = positions[inv_slot]
 
         try:
             say(f"Picking {ref} ({value}) from {inv_slot}")
             perform_pick(source_pose)
+            inventory[inv_slot]["count"] = int(inventory[inv_slot].get("count", 0)) - 1
             say(f"Placing {ref} at grid slot {dest_slot}")
             perform_place(dest_pose)
-
             PLACEMENT_HISTORY.append({
-                "src": inv_slot,
-                "dst": dest_slot,
-                "inv_slot": inv_slot,
-                "inv_delta": -1,
-                "ref": ref,
-                "type": comp_type
+                "src": inv_slot, "dst": dest_slot, "inv_slot": inv_slot, "inv_delta": -1,
+                "ref": ref, "type": comp_type,
             })
             placed_components.append(ref)
         except MovementError as e:
-            err = f"Motion error while handling {ref}: {e}. Aborting build."
-            print("❌ " + err)
-            try:
-                say(err)
-            except Exception:
-                pass
-            try:
-                _safe_return_home()
-            except Exception:
-                pass
-            break
+            return _abort_build(f"motion error while handling {ref}: {e}")
         except Exception as e:
-            err = f"Unexpected error with {ref}: {e}. Aborting build."
-            print("❌ " + err)
+            return _abort_build(f"unexpected error with {ref}: {e}")
+
+    # ---------------- Ground jumper(s), as planned ----------------
+    if jumpers:
+        parks = [("GR1", "GR3")]
+        if len(jumpers) > len(parks):
+            return _abort_build(f"plan needs {len(jumpers)} ground jumpers; only {len(parks)} available")
+        for j, (park_1, park_2) in zip(jumpers, parks):
             try:
-                say(err)
-            except Exception:
-                pass
-            try:
-                _safe_return_home()
-            except Exception:
-                pass
-            break
-
-    # ---------------- Dynamic Ground Jumper ----------------
-    try:
-        parsed_netlist = data if isinstance(data, dict) else {}
-        ground_net_name = _find_ground_net_name(parsed_netlist)
-
-        if not ground_net_name:
-            print("⚠️ Could not determine ground net name; skipping dynamic ground jumper placement.")
-        else:
-            anchor = _pick_anchor_for_ground_net(ground_net_name, parsed_netlist, component_map)
-            if not anchor:
-                print(f"⚠️ No anchor component found for ground net '{ground_net_name}'; skipping ground jumper placement.")
-            else:
-                anchor_ref, anchor_col, anchor_row = anchor
-
-                ground_row = int(anchor_row) + 2
-                target_slot_1 = f"GR{ground_row}"
-                target_slot_2 = f"{anchor_col}{ground_row}"
-
-                say("Placing dynamic ground connection.")
-
-                pose_park_1 = positions.get("GR1")    
-                pose_park_2 = positions.get("GR3")    
-                pose_target_1 = positions.get(target_slot_1)
-                pose_target_2 = positions.get(target_slot_2)
-
-                if pose_park_1 and pose_target_1:
-                    say("Picking ground jumper end one from GR1.")    
-                    perform_pick(pose_park_1)
-                    say(f"Placing ground jumper end one at {target_slot_1}")
-                    perform_place(pose_target_1)
+                say("Placing ground connection.")
+                for park, target, end in ((park_1, j["gr_slot"], 1), (park_2, j["board_slot"], 2)):
+                    perform_pick(positions[park])
+                    say(f"Placing ground jumper end {end} at {target}")
+                    perform_place(positions[target])
                     PLACEMENT_HISTORY.append({
-                        "src": "GR1",    
-                        "dst": target_slot_1,
-                        "inv_slot": None,
-                        "inv_delta": None,
-                        "ref": "GND_JUMPER_END_1",
-                        "type": "WIRE",
-                        "net": ground_net_name,
+                        "src": park, "dst": target, "inv_slot": None, "inv_delta": None,
+                        "ref": f"{j['ref']}_END_{end}", "type": "WIRE",
                     })
-
-                if pose_park_2 and pose_target_2:
-                    say("Picking ground jumper end two from GR3.")    
-                    perform_pick(pose_park_2)
-                    say(f"Placing ground jumper end two at {target_slot_2}")
-                    perform_place(pose_target_2)
-                    PLACEMENT_HISTORY.append({
-                        "src": "GR3",    
-                        "dst": target_slot_2,
-                        "inv_slot": None,
-                        "inv_delta": None,
-                        "ref": "GND_JUMPER_END_2",
-                        "type": "WIRE",
-                        "net": ground_net_name,
-                    })
-
-    except Exception as e:
-        print(f"⚠️ Dynamic ground connection failed: {e}")
+            except Exception as e:
+                return _abort_build(f"ground jumper placement failed: {e}. The circuit has no ground connection")
 
     try:
         _safe_return_home()
-        say("Build complete.")
-    except Exception:
-        pass
+    except Exception as e:
+        return _abort_build(f"return home failed: {e}")
+    say("Build complete.")
+    return {"status": "ok", "message": "Build complete."}
 
 
 # ---------------- Homing (ABSOLUTE MATH LOCK) ----------------

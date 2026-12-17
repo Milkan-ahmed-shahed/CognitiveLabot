@@ -1136,10 +1136,19 @@ async function applyCanvasPlan() {
     lastParsedNetlist = payload; // Update global for Save to Library
     document.getElementById('designerStatus').textContent = 'Planning placement...';
     try {
-        const res = await fetch('/apply_designer_plan', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+        let res = await fetch('/apply_designer_plan', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ netlist: payload, force: false })
         });
-        const data = await res.json();
+        let data = await res.json();
+        if (data.status === 'confirmation_needed') {
+            // Substitutions are never applied without the operator's consent.
+            const ok = confirm('Some values are not in stock:\n' + (data.alerts || []).map(a => a.msg).join('\n') + '\n\nUse these substitutions?');
+            if (!ok) { document.getElementById('designerStatus').textContent = 'Cancelled: substitutions not accepted.'; return; }
+            res = await fetch('/apply_designer_plan', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ netlist: payload, force: true })
+            });
+            data = await res.json();
+        }
         if (data.status === 'ok') {
             occupiedSlots = new Set(data.occupied_slots || []);
             groundSlots = new Set(data.ground_slots || []); // <-- Load exact ground locations!
@@ -1204,8 +1213,16 @@ document.getElementById('uploadForm').addEventListener('submit', async (e) => {
     const fd = new FormData(); fd.append('file', fileEl.files[0]);
     document.getElementById('uploadStatus').textContent = 'Uploading...';
     try {
-        const res = await fetch('/upload', { method: 'POST', body: fd });
-        const data = await res.json();
+        let res = await fetch('/upload', { method: 'POST', body: fd });
+        let data = await res.json();
+        if (data.status === 'confirmation_needed') {
+            // Substitutions are never applied without the operator's consent.
+            const ok = confirm('Some values are not in stock:\n' + (data.alerts || []).map(a => a.msg).join('\n') + '\n\nUse these substitutions?');
+            if (!ok) { document.getElementById('uploadStatus').textContent = 'Cancelled: substitutions not accepted.'; return; }
+            const fd2 = new FormData(); fd2.append('force', 'true');
+            res = await fetch('/upload', { method: 'POST', body: fd2 });
+            data = await res.json();
+        }
         if (data.status === 'ok') {
             occupiedSlots = new Set(data.occupied_slots || []);
             groundSlots = new Set(data.ground_slots || []); // <-- Load exact ground locations!
